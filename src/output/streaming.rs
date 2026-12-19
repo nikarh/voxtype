@@ -137,6 +137,23 @@ impl StreamingSession {
         }
     }
 
+    /// Nothing of this dictation is at the cursor yet: no text typed or
+    /// committed, no partial held or shown.
+    fn at_start(&self) -> bool {
+        self.typed_chars == 0 && self.finalized_text.is_empty() && self.partial.is_empty()
+    }
+
+    /// Engines that decode SentencePiece pieces (Parakeet unified) start
+    /// every word with a space, the first one included. At the start of a
+    /// dictation that space has nothing to separate.
+    fn trim_start_of_dictation<'a>(&self, text: &'a str) -> &'a str {
+        if self.at_start() {
+            text.trim_start()
+        } else {
+            text
+        }
+    }
+
     /// The driver backspaces go through first: the preedit driver while
     /// partials show as its preedit.
     fn backspace_driver(&self) -> Option<&dyn Preedit> {
@@ -313,6 +330,7 @@ impl StreamingSession {
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        let new_partial = self.trim_start_of_dictation(&new_partial).to_string();
         if new_partial.is_empty() {
             return Ok(());
         }
@@ -362,6 +380,7 @@ impl StreamingSession {
     /// this would silently lose whatever text was only ever seen as an
     /// unfinalized partial.
     pub fn observe_partial_delta(&mut self, new_partial: &str) {
+        let new_partial = self.trim_start_of_dictation(new_partial);
         if self.history_context.is_some() {
             self.history_raw_partial.push_str(new_partial);
         }
@@ -416,6 +435,7 @@ impl StreamingSession {
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        let text = self.trim_start_of_dictation(text);
         self.finalize_history_raw(text);
         self.note_chain(chain);
         if self.partials == Partials::Preedit {
@@ -585,6 +605,7 @@ impl StreamingSession {
     /// no cursor/focused window to type into when the session's target
     /// is a file.
     pub fn commit_segment_silent(&mut self, text: &str) {
+        let text = self.trim_start_of_dictation(text);
         self.finalize_history_raw(text);
         if text.is_empty() {
             self.clear_partial();
@@ -1531,5 +1552,38 @@ mod tests {
             .unwrap();
         assert_eq!(rec.typed(), vec!["hel"]);
         assert_eq!(session.typed_chars(), 3);
+    }
+
+    #[tokio::test]
+    async fn first_piece_of_a_dictation_has_no_leading_space() {
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, " Hello".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, " world".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .commit_segment(&chain, " again", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed(), vec!["Hello", " world", " again"]);
+        assert_eq!(session.finalized_text(), "Hello world again");
+
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(&chain, "  Final only", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.finalized_text(), "Final only");
+
+        let mut silent = StreamingSession::new();
+        silent.observe_partial_delta(" One");
+        silent.commit_segment_silent(" two");
+        assert_eq!(silent.finalized_text(), "One two");
     }
 }

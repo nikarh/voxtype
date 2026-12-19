@@ -9,6 +9,7 @@ It's based on the latest Voxtype **release**, now 1.3.2, on the branch `nikarh/v
 | Feature | In short |
 |---|---|
 | [The `imtype` driver](#the-imtype-driver) | types through a Wayland input method; live dictation shows its guess underlined instead of typing and erasing it |
+| [No leading space](#no-leading-space) | live dictation with Parakeet unified no longer starts with a space |
 
 On Arch it's the `voxtype` package in [my pacman repository](https://github.com/nikarh/arch-repo): its ONNX CPU
 binaries (`voxtype-onnx-avx2`, `voxtype-onnx-avx512`) are built from this branch, the rest are upstream's releases.
@@ -52,3 +53,9 @@ says the field can't show it, partials are typed and backspaced. The session kee
 or remove the preedit after the chain is gone, and `output::clear_preedit()` removes one a dictation left behind.
 Another typing tool that learns preedit only has to implement `Preedit` and return it from `preedit()`.
 
+## No leading space
+
+**Why:** Parakeet unified decodes SentencePiece pieces, which start every word with a space, the first word of a
+dictation included. Only the final text was trimmed, so with live typing every dictation began with a space. Now the
+streaming session drops leading whitespace from whatever comes first in a dictation (typed, shown as a preedit or
+committed); later pieces keep their separating space.
