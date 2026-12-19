@@ -2709,6 +2709,14 @@ impl Daemon {
         // nothing for `final_flush` to send as Final. See
         // `finalize_pending_partial`.
         if let Some(session) = streaming_session.as_mut() {
+            // A partial shown as a preedit was never typed.
+            session
+                .end_preedit(
+                    streaming_chain.as_deref(),
+                    self.config.output.pre_output_command.as_deref(),
+                    self.config.output.post_output_command.as_deref(),
+                )
+                .await;
             session.finalize_pending_partial();
         }
         let typed_chars = streaming_session
@@ -2731,6 +2739,7 @@ impl Daemon {
         };
         if typed_chars == 0 {
             if failure.is_some() && self.streaming_recovery_enabled() && !samples.is_empty() {
+                output::clear_preedit().await;
                 *streaming_session = None;
                 *streaming_chain = None;
                 self.recover_streaming_audio(state, file_output_path, samples)
@@ -2751,6 +2760,8 @@ impl Daemon {
                 return;
             }
         }
+        // Not handed to the batch path, whose text would replace it.
+        output::clear_preedit().await;
         if let Some(Some(error)) = failure {
             self.history_note(|pending| {
                 pending.outcome(crate::history::Outcome::TranscriptionFailed, Some(error))
@@ -5389,6 +5400,7 @@ impl Daemon {
         self.discard_recording_overrides();
         self.restore_recording_media();
         self.streaming_recovery_file_output_path = None;
+        output::clear_preedit().await;
 
         *state = State::Idle;
         self.update_state("idle");
@@ -5858,6 +5870,8 @@ impl Daemon {
             _ => false,
         };
         self.handle_transcription_result_inner(state, result).await;
+        // A streaming preedit the delivered text did not replace.
+        output::clear_preedit().await;
         // The dictation is over whichever way it ended.
         self.recording_profile = None;
         if failed {

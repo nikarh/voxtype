@@ -32,6 +32,17 @@
 //! key events on rewind. This is best-effort: on backends without a
 //! reliable BackSpace primitive (clipboard) it is a no-op.
 //!
+//! ## Partials as a preedit
+//!
+//! When the first driver in the chain offers a [`Preedit`] (imtype does),
+//! partials go out as its preedit: provisional text that the next preedit
+//! replaces, so a revision costs no backspaces and nothing provisional is
+//! ever typed. A finalized segment is sent as text through the chain, which
+//! replaces the preedit. Preedit text is not counted in `typed_chars`. When
+//! the driver reports that the focused field cannot show one, the session
+//! types partials as with any other driver, until it ends. Every other
+//! driver gets that from the start.
+//!
 //! ## Post-process hook
 //!
 //! Each finalized segment is run through the configured post-process
@@ -45,11 +56,12 @@
 //! cleanup.
 
 use crate::error::OutputError;
-use crate::output::{deliver_with_fallback, Delivered, OutputOptions, TextOutput};
+use crate::output::{deliver_with_fallback, Delivered, OutputOptions, Preedit, TextOutput};
 use crate::text::vocabulary::Vocabulary;
 use crate::text::TextProcessor;
 #[cfg(not(test))]
 use std::process::Stdio;
+use std::sync::Arc;
 #[cfg(not(test))]
 use tokio::process::Command;
 
@@ -75,6 +87,23 @@ pub struct StreamingSession {
     history_raw_partial: String,
     output_error: Option<String>,
     last_delivery: Option<Delivered>,
+    /// How partials reach the cursor; decided by the first chain seen.
+    partials: Partials,
+    /// The first driver's preedit, when it has one.
+    preedit_driver: Option<Arc<dyn Preedit>>,
+    /// The preedit this session shows, empty when none.
+    preedit: String,
+}
+
+/// How a session shows partials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Partials {
+    /// No chain seen yet.
+    Undecided,
+    /// Typed, and corrected with backspaces.
+    Typed,
+    /// As the first driver's preedit; nothing provisional is typed.
+    Preedit,
 }
 
 impl StreamingSession {
@@ -89,7 +118,109 @@ impl StreamingSession {
             history_raw_partial: String::new(),
             output_error: None,
             last_delivery: None,
+            partials: Partials::Undecided,
+            preedit_driver: None,
+            preedit: String::new(),
         }
+    }
+
+    /// Pick how partials are shown from the chain the session types with:
+    /// as a preedit when the first driver can show one.
+    fn note_chain(&mut self, chain: &[Box<dyn TextOutput>]) {
+        if self.partials == Partials::Undecided {
+            self.preedit_driver = chain.first().and_then(|o| o.preedit());
+            self.partials = if self.preedit_driver.is_some() {
+                Partials::Preedit
+            } else {
+                Partials::Typed
+            };
+        }
+    }
+
+    /// The driver backspaces go through first: the preedit driver while
+    /// partials show as its preedit.
+    fn backspace_driver(&self) -> Option<&dyn Preedit> {
+        match self.partials {
+            Partials::Preedit => self.preedit_driver.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Show the held partial as the preedit. False when it cannot be shown:
+    /// the session then types partials from here on.
+    async fn show_preedit(&mut self) -> bool {
+        let Some(driver) = self.preedit_driver.clone() else {
+            self.partials = Partials::Typed;
+            return false;
+        };
+        match driver.set_preedit(&self.partial).await {
+            Ok(true) => {
+                self.preedit.clone_from(&self.partial);
+                crate::output::note_preedit_shown(&driver);
+                true
+            }
+            other => {
+                match other {
+                    Err(e) => tracing::warn!("Preedit failed, typing partials: {}", e),
+                    Ok(_) => tracing::debug!(
+                        "The field cannot show a preedit; typing partials for this session"
+                    ),
+                }
+                // Whatever showed before is stale now.
+                self.clear_preedit().await;
+                self.partials = Partials::Typed;
+                false
+            }
+        }
+    }
+
+    /// Remove this session's preedit, if one shows.
+    async fn clear_preedit(&mut self) {
+        if !self.preedit.is_empty() {
+            self.preedit.clear();
+            if let Some(driver) = &self.preedit_driver {
+                driver.clear_preedit().await;
+            }
+        }
+    }
+
+    /// Commit or remove the preedit at the end of a session; never leaves
+    /// one behind. With the chain, the held partial is committed as text.
+    /// Without it (the stop disowned the typing surface), the text the
+    /// session holds is delivered by the daemon's batch path when nothing
+    /// was typed, whose text replaces the preedit; otherwise what the
+    /// preedit showed is committed, as a typed partial would already be.
+    pub async fn end_preedit(
+        &mut self,
+        chain: Option<&[Box<dyn TextOutput>]>,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+    ) {
+        if self.partials != Partials::Preedit {
+            return;
+        }
+        match chain {
+            Some(chain) => {
+                if let Err(e) = self
+                    .commit_segment(chain, "", None, pre_output_command, post_output_command)
+                    .await
+                {
+                    tracing::warn!("Streaming: committing the preedit failed: {}", e);
+                }
+            }
+            None if self.typed_chars > 0 && !self.preedit.is_empty() => {
+                let shown = std::mem::take(&mut self.preedit);
+                let Some(driver) = self.preedit_driver.clone() else {
+                    return;
+                };
+                match driver.commit(&shown).await {
+                    Ok(()) => self.typed_chars += shown.chars().count(),
+                    Err(e) => tracing::warn!("Streaming: committing the preedit failed: {}", e),
+                }
+            }
+            None => return,
+        }
+        self.clear_preedit().await;
     }
 
     pub fn with_history_context(
@@ -188,6 +319,16 @@ impl StreamingSession {
         if self.history_context.is_some() {
             self.history_raw_partial.push_str(&new_partial);
         }
+        self.note_chain(chain);
+        let mut new_partial = new_partial;
+        if self.partials == Partials::Preedit {
+            self.partial.push_str(&new_partial);
+            if self.show_preedit().await {
+                return Ok(());
+            }
+            // Nothing provisional is at the cursor: type all of it.
+            new_partial = std::mem::take(&mut self.partial);
+        }
 
         let history_context = self.history_context.clone();
         let opts = OutputOptions {
@@ -276,6 +417,18 @@ impl StreamingSession {
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
         self.finalize_history_raw(text);
+        self.note_chain(chain);
+        if self.partials == Partials::Preedit {
+            return self
+                .commit_over_preedit(
+                    chain,
+                    text,
+                    text_processing,
+                    pre_output_command,
+                    post_output_command,
+                )
+                .await;
+        }
         // A backend can finalize text that was already typed as a provisional
         // partial without adding a new tail (Soniox does this commonly). Only
         // now, at Final, may the cleanup pipeline rewrite it. If correction is
@@ -288,7 +441,7 @@ impl StreamingSession {
                 let processed = tp.process_with_vocabulary(&raw, vocabulary);
                 if processed != raw {
                     let provisional_chars = self.partial.chars().count();
-                    let emitted = emit_backspaces(provisional_chars).await;
+                    let emitted = emit_backspaces(provisional_chars, self.backspace_driver()).await;
                     if emitted == provisional_chars {
                         let history_context = self.history_context.clone();
                         let opts = OutputOptions {
@@ -370,6 +523,45 @@ impl StreamingSession {
         Ok(())
     }
 
+    /// `commit_segment` while partials show as a preedit: the held partial
+    /// and `text` are final now and go out as text, which replaces the
+    /// preedit.
+    async fn commit_over_preedit(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        text: &str,
+        text_processing: Option<(&TextProcessor, Option<&Vocabulary>)>,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+    ) -> Result<(), OutputError> {
+        let raw = format!("{}{}", self.partial, text);
+        self.clear_partial();
+        let committed = match text_processing {
+            Some((tp, vocabulary)) => tp.process_with_vocabulary(&raw, vocabulary),
+            None => raw,
+        };
+        if committed.is_empty() {
+            self.clear_preedit().await;
+            return Ok(());
+        }
+        let history_context = self.history_context.clone();
+        let opts = OutputOptions {
+            history_context: history_context.as_ref(),
+            pre_output_command,
+            post_output_command,
+            wait_for_modifier_release: false,
+            modifier_release_timeout: std::time::Duration::from_millis(0),
+        };
+        let result = deliver_with_fallback(chain, &committed, opts).await;
+        // The preedit driver's text replaced the preedit; a driver after it
+        // in the chain did not.
+        self.clear_preedit().await;
+        self.note_delivery(result)?;
+        self.typed_chars += committed.chars().count();
+        self.finalized_text.push_str(&committed);
+        Ok(())
+    }
+
     /// Fold any still-pending `partial` into `finalized_text` without a
     /// trailing Final segment. For file-output sessions, `commit_segment_silent`
     /// only runs when the engine happens to emit a `Final` event — but the
@@ -427,11 +619,27 @@ impl StreamingSession {
     ) -> Result<(), OutputError> {
         // Revisions may remove only provisional text, never a prior Final.
         self.revise_history_raw(backspace);
+        self.note_chain(chain);
+        if self.partials == Partials::Preedit {
+            // The partial was never typed: trim it; the commit's text
+            // replaces the preedit.
+            let keep = self.partial.chars().count().saturating_sub(backspace);
+            self.partial = self.partial.chars().take(keep).collect();
+            return self
+                .commit_segment(
+                    chain,
+                    text,
+                    text_processing,
+                    pre_output_command,
+                    post_output_command,
+                )
+                .await;
+        }
         let n = backspace
             .min(self.partial.chars().count())
             .min(self.typed_chars);
         if n > 0 {
-            let emitted = emit_backspaces(n).await;
+            let emitted = emit_backspaces(n, self.backspace_driver()).await;
             if emitted == 0 {
                 // No backspace-capable backend ran. The cursor still
                 // shows the old partial — DO NOT touch our bookkeeping,
@@ -499,12 +707,14 @@ impl StreamingSession {
     /// The session can be re-used after rewind, though the daemon
     /// typically discards it.
     pub async fn rewind(&mut self) -> Result<(), OutputError> {
+        // A preedit was never typed: removing it is all it takes.
+        self.clear_preedit().await;
         let count = self.typed_chars;
         if count == 0 {
             return Ok(());
         }
 
-        if emit_backspaces(count).await > 0 {
+        if emit_backspaces(count, self.backspace_driver()).await > 0 {
             self.typed_chars = 0;
             return Ok(());
         }
@@ -530,15 +740,20 @@ impl Default for StreamingSession {
 // Unit tests exercise bookkeeping with an in-memory output, never the real
 // focused application. Treat backspaces as successful in that test surface.
 #[cfg(test)]
-async fn emit_backspaces(count: usize) -> usize {
+async fn emit_backspaces(count: usize, _driver: Option<&dyn Preedit>) -> usize {
     tests::BACKSPACES.with(|counts| counts.borrow_mut().push(count));
     count
 }
 
 #[cfg(not(test))]
-async fn emit_backspaces(count: usize) -> usize {
+async fn emit_backspaces(count: usize, driver: Option<&dyn Preedit>) -> usize {
     if count == 0 {
         return 0;
+    }
+    if let Some(driver) = driver {
+        if driver.backspaces(count).await {
+            return count;
+        }
     }
     if try_wtype_backspaces(count).await {
         return count;
@@ -1116,5 +1331,205 @@ mod tests {
         // Should succeed without spawning anything.
         session.rewind().await.unwrap();
         assert_eq!(session.typed_chars(), 0);
+    }
+
+    /// A chain whose first driver is imtype, talking to a fake daemon.
+    fn imtype_chain(daemon: &crate::output::imtype::tests::FakeDaemon) -> Vec<Box<dyn TextOutput>> {
+        // SAFETY-free on edition 2021; the imtype tests serialize on SERIAL.
+        std::env::set_var("IMTYPE_SOCKET", &daemon.path);
+        vec![Box::new(crate::output::imtype::ImtypeOutput::new(
+            false, None, false,
+        ))]
+    }
+
+    fn kinds(requests: Vec<serde_json::Value>) -> Vec<String> {
+        requests
+            .into_iter()
+            .filter(|r| r["type"] != "status")
+            .map(|r| match r["type"].as_str().unwrap() {
+                "key" => format!("key {}", r["key"].as_str().unwrap()),
+                kind => format!("{kind} {}", r["text"].as_str().unwrap()),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn imtype_shows_partials_as_preedit_and_commits_text() {
+        use crate::output::imtype::tests::{input_method, FakeDaemon, SERIAL};
+        let _serial = SERIAL.lock().await;
+        let daemon = FakeDaemon::start(input_method);
+        let chain = imtype_chain(&daemon);
+        let mut session = StreamingSession::new();
+
+        session
+            .type_partial_delta(&chain, "hel".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, "lo wrld".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.typed_chars(), 0, "a preedit is not typed");
+        // Revision: drop "wrld", finalize "world" — no backspaces.
+        session
+            .replace_and_commit(&chain, 4, "world", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.typed_chars(), 11);
+        assert_eq!(session.finalized_text(), "hello world");
+        assert!(StreamingSession::take_test_backspaces().is_empty());
+        assert_eq!(
+            kinds(daemon.take()),
+            vec!["preedit hel", "preedit hello wrld", "text hello world"]
+        );
+
+        // A partial left at the end is committed, not left as a preedit.
+        session
+            .type_partial_delta(&chain, " again".into(), None, None)
+            .await
+            .unwrap();
+        session.end_preedit(Some(&chain), None, None).await;
+        assert_eq!(kinds(daemon.take()), vec!["preedit  again", "text  again"]);
+        assert_eq!(session.typed_chars(), 17);
+
+        // Cancel removes the preedit and backspaces only what was typed.
+        session
+            .type_partial_delta(&chain, "x".into(), None, None)
+            .await
+            .unwrap();
+        session.rewind().await.unwrap();
+        assert_eq!(kinds(daemon.take()), vec!["preedit x", "preedit "]);
+        assert_eq!(StreamingSession::take_test_backspaces(), vec![17]);
+        std::env::remove_var("IMTYPE_SOCKET");
+    }
+
+    #[tokio::test]
+    async fn imtype_without_input_method_types_partials() {
+        use crate::output::imtype::tests::{FakeDaemon, SERIAL};
+        let _serial = SERIAL.lock().await;
+        let daemon = FakeDaemon::start(|request| {
+            if request["type"] == "preedit" {
+                r#"{"ok":true,"via":"nothing"}"#.to_string()
+            } else {
+                r#"{"ok":true,"via":"keyboard"}"#.to_string()
+            }
+        });
+        let chain = imtype_chain(&daemon);
+        let mut session = StreamingSession::new();
+
+        session
+            .type_partial_delta(&chain, "hel".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, "lo".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.typed_chars(), 5);
+        session
+            .replace_and_commit(&chain, 2, "p", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(StreamingSession::take_test_backspaces(), vec![2]);
+        assert_eq!(session.finalized_text(), "help");
+        assert_eq!(
+            kinds(daemon.take()),
+            vec!["preedit hel", "text hel", "text lo", "text p"]
+        );
+        std::env::remove_var("IMTYPE_SOCKET");
+    }
+
+    #[tokio::test]
+    async fn disowned_end_leaves_the_preedit_to_the_batch_text() {
+        use crate::output::imtype::tests::{input_method, FakeDaemon, SERIAL};
+        let _serial = SERIAL.lock().await;
+        let daemon = FakeDaemon::start(input_method);
+        let chain = imtype_chain(&daemon);
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, "hi".into(), None, None)
+            .await
+            .unwrap();
+        session.commit_segment_silent(" there");
+        session.end_preedit(None, None, None).await;
+        // Nothing typed: the daemon delivers "hi there" as text, replacing it.
+        assert_eq!(kinds(daemon.take()), vec!["preedit hi"]);
+        session.finalize_pending_partial();
+        assert_eq!(session.finalized_text(), "hi there");
+        crate::output::clear_preedit().await;
+        assert_eq!(kinds(daemon.take()), vec!["preedit "]);
+        std::env::remove_var("IMTYPE_SOCKET");
+    }
+
+    /// Any driver that offers a preedit gets partials as one, not only
+    /// imtype: the session goes through [`Preedit`] alone.
+    #[tokio::test]
+    async fn any_driver_with_a_preedit_gets_partials_as_one() {
+        struct LogPreedit(std::sync::Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl Preedit for LogPreedit {
+            async fn set_preedit(&self, text: &str) -> Result<bool, OutputError> {
+                self.0.lock().unwrap().push(format!("preedit {text}"));
+                Ok(true)
+            }
+            async fn clear_preedit(&self) {
+                self.0.lock().unwrap().push("clear".into());
+            }
+            async fn commit(&self, text: &str) -> Result<(), OutputError> {
+                self.0.lock().unwrap().push(format!("commit {text}"));
+                Ok(())
+            }
+            async fn backspaces(&self, _count: usize) -> bool {
+                false
+            }
+        }
+        struct PreeditOutput(std::sync::Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl TextOutput for PreeditOutput {
+            async fn output(&self, text: &str) -> Result<(), OutputError> {
+                self.0.lock().unwrap().push(format!("text {text}"));
+                Ok(())
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                "preedit-test"
+            }
+            fn preedit(&self) -> Option<Arc<dyn Preedit>> {
+                Some(Arc::new(LogPreedit(self.0.clone())))
+            }
+        }
+
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let chain: Vec<Box<dyn TextOutput>> = vec![Box::new(PreeditOutput(log.clone()))];
+        assert!(chain[0].supports_preedit());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, "hel".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .replace_and_commit(&chain, 1, "lo", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.finalized_text(), "helo");
+        assert!(StreamingSession::take_test_backspaces().is_empty());
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec!["preedit hel", "text helo", "clear"]
+        );
+
+        // A driver without one types partials.
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let typed = chain_with(rec.clone());
+        assert!(!typed[0].supports_preedit());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&typed, "hel".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed(), vec!["hel"]);
+        assert_eq!(session.typed_chars(), 3);
     }
 }

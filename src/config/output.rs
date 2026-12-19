@@ -399,6 +399,9 @@ pub enum OutputDriver {
     Clipboard,
     /// Clipboard via xclip (X11)
     Xclip,
+    /// imtype - Wayland input method with preedit for streaming partials,
+    /// its own virtual keyboard where the field takes no input method
+    Imtype,
     /// Hyprland's own `send_shortcut` dispatcher via hyprctl. Paste mode
     /// only: it sends the paste keystroke and the auto-submit Enter, never
     /// text. Opt-in; never part of a default order.
@@ -422,6 +425,7 @@ impl std::fmt::Display for OutputDriver {
             OutputDriver::Ydotool => write!(f, "ydotool"),
             OutputDriver::Clipboard => write!(f, "clipboard"),
             OutputDriver::Xclip => write!(f, "xclip"),
+            OutputDriver::Imtype => write!(f, "imtype"),
             OutputDriver::Hyprland => write!(f, "hyprland"),
         }
     }
@@ -439,9 +443,10 @@ impl std::str::FromStr for OutputDriver {
             "ydotool" => Ok(OutputDriver::Ydotool),
             "clipboard" => Ok(OutputDriver::Clipboard),
             "xclip" => Ok(OutputDriver::Xclip),
+            "imtype" => Ok(OutputDriver::Imtype),
             "hyprland" => Ok(OutputDriver::Hyprland),
             _ => Err(format!(
-                "Unknown driver '{}'. Valid options: wtype, eitype, dotool, xdotool, ydotool, clipboard, xclip, hyprland",
+                "Unknown driver '{}'. Valid options: wtype, eitype, dotool, xdotool, ydotool, clipboard, xclip, imtype, hyprland",
                 s
             )),
         }

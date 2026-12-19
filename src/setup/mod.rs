@@ -532,6 +532,7 @@ pub fn configured_primary_method(
             OutputDriver::Ydotool => status.ydotool.available,
             OutputDriver::Clipboard => status.wl_copy.available,
             OutputDriver::Xclip => status.xclip.available,
+            OutputDriver::Imtype => crate::output::imtype::binary().is_some(),
             // Paste-only; type mode skips it.
             OutputDriver::Hyprland => false,
         };

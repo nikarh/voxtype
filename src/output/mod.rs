@@ -29,6 +29,7 @@ pub mod dotool;
 pub mod eitype;
 pub mod fallback;
 pub mod hyprland;
+pub mod imtype;
 // modifier_guard is evdev-based; macOS has its own osascript modifier handling.
 #[cfg(target_os = "linux")]
 pub mod modifier_guard;
@@ -54,6 +55,7 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::process::Command;
 
 /// Find the ydotool daemon socket by checking known locations.
@@ -310,6 +312,68 @@ pub trait TextOutput: Send + Sync {
 
     /// Human-readable name for logging
     fn name(&self) -> &'static str;
+
+    /// Whether this driver can show a preedit; see [`TextOutput::preedit`].
+    fn supports_preedit(&self) -> bool {
+        self.preedit().is_some()
+    }
+
+    /// The driver's preedit, when it can show one. A streaming session whose
+    /// first driver has one shows partials through it instead of typing and
+    /// backspacing them. The handle outlives the borrow of the chain: a
+    /// session keeps it to clean up after the chain is gone.
+    fn preedit(&self) -> Option<Arc<dyn Preedit>> {
+        None
+    }
+}
+
+/// A preedit: provisional text shown at the cursor (typically underlined)
+/// that the next preedit or committed text replaces, so revising it costs no
+/// backspaces and it is never typed. Drivers that type through an input
+/// method can offer one; see [`TextOutput::preedit`].
+#[async_trait::async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds #[must_use] to methods returning must-use futures"
+)]
+pub trait Preedit: Send + Sync {
+    /// Show `text` as the preedit, replacing the previous one; an empty
+    /// `text` removes it. `Ok(false)` when the focused field cannot show a
+    /// preedit (nothing was shown); the caller types instead.
+    async fn set_preedit(&self, text: &str) -> Result<bool, OutputError>;
+
+    /// Remove the preedit if one is showing. Never fails: called on the way
+    /// out of a dictation, where a stuck preedit is the one thing to avoid.
+    async fn clear_preedit(&self);
+
+    /// Insert `text` at the cursor as is (no `append_text`, no auto-submit),
+    /// replacing the preedit.
+    async fn commit(&self, text: &str) -> Result<(), OutputError>;
+
+    /// Press BackSpace `count` times in the same field, through the
+    /// driver. True when every press went through.
+    async fn backspaces(&self, count: usize) -> bool;
+}
+
+/// The last preedit shown, kept so that [`clear_preedit`] can remove it
+/// wherever a dictation ends, with or without its session.
+static SHOWN_PREEDIT: std::sync::Mutex<Option<Arc<dyn Preedit>>> = std::sync::Mutex::new(None);
+
+/// Note that `preedit` shows text, for [`clear_preedit`].
+pub fn note_preedit_shown(preedit: &Arc<dyn Preedit>) {
+    *SHOWN_PREEDIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(preedit.clone());
+}
+
+/// Remove whatever preedit a dictation left showing, if any. Safe to call
+/// at any time: it does nothing when none shows.
+pub async fn clear_preedit() {
+    let shown = SHOWN_PREEDIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(preedit) = shown {
+        preedit.clear_preedit().await;
+    }
 }
 
 /// Default driver order for type mode. New drivers (xdotool) are opt-in
@@ -375,6 +439,11 @@ fn create_driver_output(
             Box::new(clipboard::ClipboardOutput::new(config.append_text.clone()))
         }
         OutputDriver::Xclip => Box::new(xclip::XclipOutput::new(config.append_text.clone())),
+        OutputDriver::Imtype => Box::new(imtype::ImtypeOutput::new(
+            config.auto_submit,
+            config.append_text.clone(),
+            config.shift_enter_newlines,
+        )),
         // Paste-only; type_mode_driver_order drops it before this point.
         OutputDriver::Hyprland => return None,
     })
@@ -644,8 +713,10 @@ pub struct OutputOptions<'a> {
 /// keybindings when modifiers are held. Used to filter the chain when the
 /// modifier-release wait times out.
 fn is_keystroke_method(name: &str) -> bool {
-    matches!(name, "wtype" | "eitype" | "dotool" | "xdotool" | "ydotool")
-        || name.starts_with("paste")
+    matches!(
+        name,
+        "wtype" | "eitype" | "dotool" | "xdotool" | "ydotool" | "imtype"
+    ) || name.starts_with("paste")
 }
 
 /// True when any method in the chain synthesizes keystrokes, so the
